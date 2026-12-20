@@ -197,7 +197,7 @@ impl PostgresStore {
         )
         .bind(provider)
         .bind(provider_uid)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut tx)
         .await
         .map_err(map_db_error)?
         {
@@ -206,7 +206,7 @@ impl PostgresStore {
             )
             .bind(display_name)
             .bind(user_id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(map_db_error)?;
             sqlx::query(
@@ -214,7 +214,7 @@ impl PostgresStore {
             )
             .bind(provider)
             .bind(provider_uid)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(map_db_error)?;
             tx.commit().await.map_err(map_db_error)?;
@@ -227,7 +227,7 @@ impl PostgresStore {
             )
             .bind(steam_id)
             .bind(display_name)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut tx)
             .await
             .map_err(map_db_error)?
             .0
@@ -237,7 +237,7 @@ impl PostgresStore {
             )
             .bind(display_name)
             .bind(provider)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut tx)
             .await
             .map_err(map_db_error)?
             .0
@@ -250,7 +250,7 @@ impl PostgresStore {
             .bind(provider)
             .bind(provider_uid)
             .bind(user_id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(map_db_error)?;
             if inserted.rows_affected() == 0 {
@@ -286,7 +286,7 @@ impl PostgresStore {
         )
         .bind(provider)
         .bind(provider_uid)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut tx)
         .await
         .map_err(map_db_error)?;
         let Some((user_id,)) = row else {
@@ -298,7 +298,7 @@ impl PostgresStore {
         )
         .bind(display_name)
         .bind(user_id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(map_db_error)?;
         sqlx::query(
@@ -307,7 +307,7 @@ impl PostgresStore {
         .bind(provider)
         .bind(provider_uid)
         .bind(user_id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(map_db_error)?;
         tx.commit().await.map_err(map_db_error)?;

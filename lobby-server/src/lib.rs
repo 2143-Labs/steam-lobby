@@ -8,9 +8,9 @@ use std::sync::Arc;
 use axum::{Router, routing::get};
 use tower_http::cors::CorsLayer;
 use tower_http::set_header::SetResponseHeaderLayer;
-use tower_http::trace::TraceLayer;
 
 pub mod auth_providers;
+pub mod telemetry;
 pub mod commands;
 pub use db::{RequeueDecision, StoredResolution, Umvc3Verdict};
 mod db;
@@ -36,6 +36,8 @@ use steam_auth::SteamAuthService;
 use lobby_core::traits::QueueStore;
 use lobby_core::types::{ConnectionStrategy, ModeSpec};
 pub use state::AppState; // re-exported so integration tests can name the type
+/// Instrumented Postgres pool: every query emits an OpenTelemetry client span.
+pub type Db = sqlx_otel::Pool<sqlx::Postgres>;
 use state::RuntimeConfig;
 
 pub struct AppConfig {
@@ -114,7 +116,7 @@ pub async fn build_app(config: AppConfig) -> (Router, Arc<AppState>) {
         }
     }
 
-    let pool = match config.pool.clone() {
+    let raw_pool = match config.pool.clone() {
         Some(p) => p,
         None => sqlx::postgres::PgPoolOptions::new()
             .max_connections(10)
@@ -124,9 +126,12 @@ pub async fn build_app(config: AppConfig) -> (Router, Arc<AppState>) {
             .expect("database connection failed — check DATABASE_URL"),
     };
     sqlx::migrate!()
-        .run(&pool)
+        .run(&raw_pool)
         .await
         .expect("database migrations failed");
+    let pool: Db = sqlx_otel::PoolBuilder::from(raw_pool)
+        .with_pool_name("steam-lobby")
+        .build();
 
     let store = PostgresStore::new(pool, config.steam_backed_accounts_only);
 
@@ -357,8 +362,8 @@ pub async fn build_app(config: AppConfig) -> (Router, Arc<AppState>) {
             axum::http::header::REFERRER_POLICY,
             axum::http::HeaderValue::from_static("no-referrer"),
         ))
-        .layer(TraceLayer::new_for_http())
         .with_state(state.clone());
+    let app = crate::telemetry::with_http_tracing(app);
 
     (app, state)
 }

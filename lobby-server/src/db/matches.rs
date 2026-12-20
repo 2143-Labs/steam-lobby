@@ -294,7 +294,7 @@ impl MatchStore for PostgresStore {
         .bind(rating_a.sigma)
         .bind(player_a)
         .bind(game_mode)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(map_db_error)?;
         sqlx::query(
@@ -305,7 +305,7 @@ impl MatchStore for PostgresStore {
         .bind(rating_b.sigma)
         .bind(player_b)
         .bind(game_mode)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(map_db_error)?;
         sqlx::query(
@@ -316,14 +316,14 @@ impl MatchStore for PostgresStore {
         .bind(outcome)
         .bind(mu_change_a)
         .bind(mu_change_b)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(map_db_error)?;
         sqlx::query(
             "UPDATE matches SET status = 'Resolved', ended_at = NOW() WHERE match_token = $1",
         )
         .bind(token)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(map_db_error)?;
         tx.commit().await.map_err(map_db_error)
@@ -372,7 +372,7 @@ impl PostgresStore {
 
     pub(crate) async fn finalize_umvc3_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut sqlx_otel::Transaction<'_, sqlx::Postgres>,
         match_token: &str,
         verdict: Umvc3Verdict,
         requeue: RequeueDecision,
@@ -391,7 +391,7 @@ impl PostgresStore {
                  FROM matches WHERE match_token = $1 FOR UPDATE",
             )
             .bind(match_token)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(map_db_error)?
         else {
@@ -406,7 +406,7 @@ impl PostgresStore {
                  FROM umvc3_matches WHERE match_token = $1 FOR UPDATE",
             )
             .bind(match_token)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(map_db_error)?
         else {
@@ -421,7 +421,7 @@ impl PostgresStore {
                 "SELECT outcome, mu_change_a, mu_change_b FROM match_results WHERE match_token = $1",
             )
             .bind(match_token)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(map_db_error)?
         {
@@ -453,7 +453,7 @@ impl PostgresStore {
              WHERE user_id = ANY($1) ORDER BY user_id FOR UPDATE",
         )
         .bind(&ids[..])
-        .fetch_all(&mut **tx)
+        .fetch_all(&mut *tx)
         .await
         .map_err(map_db_error)?;
         if locked_states.len() != 2
@@ -484,7 +484,7 @@ impl PostgresStore {
                 .bind(user_id)
                 .bind(&game_mode)
                 .bind(25.0 / 3.0)
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await
                 .map_err(map_db_error)?;
             }
@@ -494,7 +494,7 @@ impl PostgresStore {
             )
             .bind(&ids[..])
             .bind(&game_mode)
-            .fetch_all(&mut **tx)
+            .fetch_all(&mut *tx)
             .await
             .map_err(map_db_error)?;
             if ratings.len() != 2 {
@@ -533,7 +533,7 @@ impl PostgresStore {
             .bind(new_a.sigma)
             .bind(player_a)
             .bind(&game_mode)
-            .execute(&mut **tx)
+            .execute(&mut *tx)
             .await
             .map_err(map_db_error)?;
             sqlx::query(
@@ -544,7 +544,7 @@ impl PostgresStore {
             .bind(new_b.sigma)
             .bind(player_b)
             .bind(&game_mode)
-            .execute(&mut **tx)
+            .execute(&mut *tx)
             .await
             .map_err(map_db_error)?;
             (Some(new_a.mu - old_a.mu), Some(new_b.mu - old_b.mu))
@@ -560,7 +560,7 @@ impl PostgresStore {
                 .bind(user_id)
                 .bind(&game_mode)
                 .bind(25.0 / 3.0)
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await
                 .map_err(map_db_error)?;
             }
@@ -570,7 +570,7 @@ impl PostgresStore {
             )
             .bind(&ids[..])
             .bind(&game_mode)
-            .fetch_all(&mut **tx)
+            .fetch_all(&mut *tx)
             .await
             .map_err(map_db_error)?;
             if locked_rating_ids.len() != 2 {
@@ -588,14 +588,14 @@ impl PostgresStore {
         .bind(outcome)
         .bind(mu_change_a)
         .bind(mu_change_b)
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await
         .map_err(map_db_error)?;
         sqlx::query(
             "UPDATE matches SET status = 'Resolved', ended_at = NOW() WHERE match_token = $1",
         )
         .bind(match_token)
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await
         .map_err(map_db_error)?;
         sqlx::query(
@@ -609,7 +609,7 @@ impl PostgresStore {
         } else {
             "resolved"
         })
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await
         .map_err(map_db_error)?;
 
@@ -618,7 +618,7 @@ impl PostgresStore {
              ORDER BY user_id FOR UPDATE",
         )
         .bind(&ids[..])
-        .fetch_all(&mut **tx)
+        .fetch_all(&mut *tx)
         .await
         .map_err(map_db_error)?;
 
@@ -643,7 +643,7 @@ impl PostgresStore {
             .bind(if should_requeue { "Queueing" } else { "InMenus" })
             .bind(user_id)
             .bind(match_token)
-            .execute(&mut **tx)
+            .execute(&mut *tx)
             .await
             .map_err(map_db_error)?;
             if should_requeue {
@@ -652,7 +652,7 @@ impl PostgresStore {
                 sqlx::query("DELETE FROM matchmaking_queue WHERE user_id = $1 AND game_mode <> $2")
                     .bind(user_id)
                     .bind(&game_mode)
-                    .execute(&mut **tx)
+                    .execute(&mut *tx)
                     .await
                     .map_err(map_db_error)?;
                 sqlx::query(
@@ -670,7 +670,7 @@ impl PostgresStore {
                 .bind(&game_mode)
                 .bind(difficulty)
                 .bind(original_queued_at)
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await
                 .map_err(map_db_error)?;
             }
@@ -691,7 +691,7 @@ impl PostgresStore {
                  RETURNING next_sequence - 1",
             )
             .bind(recipient)
-            .fetch_one(&mut **tx)
+            .fetch_one(&mut *tx)
             .await
             .map_err(map_db_error)?;
             sequences.insert(recipient, sequence);
@@ -720,7 +720,7 @@ impl PostgresStore {
             .bind(serde_json::json!({
                 "result": { "outcome": player_outcome, "mmr_delta": mmr_delta },
             }))
-            .execute(&mut **tx)
+            .execute(&mut *tx)
             .await
             .map_err(map_db_error)?;
         }
