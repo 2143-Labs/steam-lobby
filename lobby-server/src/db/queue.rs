@@ -180,7 +180,7 @@ impl PostgresStore {
                      WHERE user_id = ANY($1) ORDER BY user_id FOR UPDATE",
                 )
                 .bind(&ids[..])
-                .fetch_all(&mut *tx)
+                .fetch_all(&mut tx)
                 .await
                 .map_err(map_db_error)?;
                 if states.len() != 2
@@ -200,7 +200,7 @@ impl PostgresStore {
                 )
                 .bind(&ids[..])
                 .bind(mode)
-                .fetch_all(&mut *tx)
+                .fetch_all(&mut tx)
                 .await
                 .map_err(map_db_error)?;
                 if locked.len() != 2 {
@@ -209,7 +209,7 @@ impl PostgresStore {
                 }
 
                 let db_now = sqlx::query_scalar::<_, DateTime<Utc>>("SELECT NOW()")
-                    .fetch_one(&mut *tx)
+                    .fetch_one(&mut tx)
                     .await
                     .map_err(map_db_error)?;
                 if native
@@ -250,7 +250,7 @@ impl PostgresStore {
                 .bind(a.0)
                 .bind(b.0)
                 .bind(db_now - chrono::Duration::seconds(pair_cooldown_secs))
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut tx)
                 .await
                 .map_err(map_db_error)?;
                 if on_cooldown {
@@ -293,7 +293,7 @@ impl PostgresStore {
                 .bind(format!("{:?}", match_info.connection).to_lowercase())
                 .bind(&match_info.result_secret)
                 .bind(db_now)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await
                 .map_err(map_db_error)?;
 
@@ -311,7 +311,7 @@ impl PostgresStore {
                     .bind(attempt_id)
                     .bind(locked_a.4)
                     .bind(locked_b.4)
-                    .execute(&mut *tx)
+                    .execute(&mut tx)
                     .await
                     .map_err(map_db_error)?;
                     sqlx::query(
@@ -320,7 +320,7 @@ impl PostgresStore {
                     )
                     .bind(&match_info.match_token)
                     .bind(&ids[..])
-                    .execute(&mut *tx)
+                    .execute(&mut tx)
                     .await
                     .map_err(map_db_error)?;
 
@@ -336,7 +336,7 @@ impl PostgresStore {
                              RETURNING next_sequence - 1",
                         )
                         .bind(recipient)
-                        .fetch_one(&mut *tx)
+                        .fetch_one(&mut tx)
                         .await
                         .map_err(map_db_error)?;
                         sequences.insert(recipient, sequence);
@@ -359,7 +359,7 @@ impl PostgresStore {
                             "deadline": deadline,
                             "attempt": attempt_id,
                         }))
-                        .execute(&mut *tx)
+                        .execute(&mut tx)
                         .await
                         .map_err(map_db_error)?;
                     }
@@ -369,7 +369,7 @@ impl PostgresStore {
                          VALUES ($1, 'paired', NULL)",
                     )
                     .bind(&match_info.match_token)
-                    .execute(&mut *tx)
+                    .execute(&mut tx)
                     .await
                     .map_err(map_db_error)?;
                 }
@@ -379,7 +379,7 @@ impl PostgresStore {
                 )
                 .bind(&ids[..])
                 .bind(mode)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await
                 .map_err(map_db_error)?;
                 tx.commit().await.map_err(map_db_error)?;

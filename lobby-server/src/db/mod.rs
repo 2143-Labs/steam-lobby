@@ -9,21 +9,21 @@ use lobby_core::types::{
     ConnectionStrategy, MatchDifficulty, MatchEvent, MatchInfo, MatchReport, MatchStatus, ModeSpec,
     OpenSkillRating, PlayerInfo, PlayerState, QueueEntry, ResultAuthority, SteamId,
 };
-use sqlx::PgPool;
+use crate::Db;
 
 pub struct PostgresStore {
-    pool: PgPool,
+    pool: Db,
     steam_backed_accounts_only: bool,
 }
 
 impl PostgresStore {
-    pub fn new(pool: PgPool, steam_backed_accounts_only: bool) -> Self {
+    pub fn new(pool: Db, steam_backed_accounts_only: bool) -> Self {
         Self {
             pool,
             steam_backed_accounts_only,
         }
     }
-    pub(crate) fn pool(&self) -> &PgPool {
+    pub(crate) fn pool(&self) -> &Db {
         &self.pool
     }
 }

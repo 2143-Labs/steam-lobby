@@ -11,7 +11,24 @@ fn positive_env(name:&str,default:u64)->u64 {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = dotenvy::dotenv();
-    tracing_subscriber::fmt::init();
+    use tracing_subscriber::prelude::*;
+    lobby_server::telemetry::init(
+        "steam-lobby",
+        env!("CARGO_PKG_VERSION"),
+        vec![opentelemetry::KeyValue::new(
+            "service.instance.id",
+            lobby_server::telemetry::instance_id(),
+        )],
+    );
+    tracing_subscriber::registry()
+        .with(lobby_server::telemetry::layer().with_filter(lobby_server::telemetry::otel_filter()))
+        .with(
+            tracing_subscriber::fmt::layer().with_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            ),
+        )
+        .init();
 
     let host = std::env::var("LOBBY_HOST").unwrap_or_else(|_| "0.0.0.0".into());
     let port: u16 = std::env::var("LOBBY_PORT")
@@ -146,6 +163,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .with_graceful_shutdown(shutdown_signal())
     .await?;
+    lobby_server::telemetry::shutdown();
     Ok(())
 }
 

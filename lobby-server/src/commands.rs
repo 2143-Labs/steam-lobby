@@ -11,9 +11,11 @@ use lobby_core::types::{MatchDifficulty, ResultAuthority};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{Postgres, Row};
+use sqlx_otel::Transaction;
 use uuid::Uuid;
 
+use crate::Db;
 use crate::db::{RequeueDecision, StoredResolution, Umvc3Verdict};
 use crate::state::AppState;
 
@@ -370,8 +372,8 @@ fn command_error(code: &'static str) -> LobbyError {
     LobbyError::MatchStateMismatch(code.to_owned())
 }
 
-fn pool(state: &AppState) -> &PgPool {
-    // Required store seam: `PostgresStore::pool(&self) -> &PgPool`.
+fn pool(state: &AppState) -> &Db {
+    // Required store seam: `PostgresStore::pool(&self) -> &Db`.
     state.store.pool()
 }
 
@@ -405,7 +407,7 @@ fn canonicalize_json(value: &mut Value) {
 }
 
 async fn replay_receipt(
-    executor: &PgPool,
+    executor: &Db,
     actor: &CommandActor,
     command_id: Uuid,
     payload_hash: &[u8],
@@ -481,14 +483,14 @@ async fn admit_user_command(
          ON CONFLICT(user_id) DO NOTHING",
     )
     .bind(actor.user_id)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(db_error)?;
     let next_sequence: i64 = sqlx::query_scalar(
         "SELECT next_sequence FROM command_user_counters WHERE user_id=$1 FOR UPDATE",
     )
     .bind(actor.user_id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut tx)
     .await
     .map_err(db_error)?;
 
@@ -504,7 +506,7 @@ async fn admit_user_command(
             "SELECT state,active_match_token FROM player_state WHERE user_id=$1 FOR UPDATE",
         )
         .bind(actor.user_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut tx)
         .await
         .map_err(db_error)?;
         let state_row = match state_row {
@@ -521,7 +523,7 @@ async fn admit_user_command(
                      VALUES($1,'InMenus',NOW()) ON CONFLICT (user_id) DO NOTHING",
                 )
                 .bind(actor.user_id)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await
                 .map_err(db_error)?;
                 ("InMenus".to_string(), None)
@@ -534,7 +536,7 @@ async fn admit_user_command(
             "SELECT game_mode FROM matchmaking_queue WHERE user_id=$1 ORDER BY user_id FOR UPDATE",
         )
         .bind(actor.user_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut tx)
         .await
         .map_err(db_error)?;
         if queued_mode.as_deref().is_some_and(|queued| queued != mode) {
@@ -556,12 +558,12 @@ async fn admit_user_command(
     .bind(command.kind())
     .bind(payload)
     .bind(payload_hash)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(db_error)?;
     sqlx::query("UPDATE command_user_counters SET next_sequence=next_sequence+1 WHERE user_id=$1")
         .bind(actor.user_id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
@@ -581,7 +583,7 @@ async fn lock_dedupe_key(
     let key = format!("{}:{}:{command_id}", actor.session_kind.as_str(), actor.session_id);
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
         .bind(key)
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await
         .map_err(db_error)?;
     Ok(())
@@ -600,7 +602,7 @@ async fn replay_receipt_in_tx(
     .bind(actor.session_kind.as_str())
     .bind(actor.session_id)
     .bind(command_id)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(db_error)?;
     match existing {
@@ -634,7 +636,7 @@ async fn admit_match_command(
         "SELECT player_a,player_b FROM matches WHERE match_token=$1 FOR UPDATE",
     )
     .bind(match_token)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut tx)
     .await
     .map_err(db_error)?
     .ok_or_else(|| LobbyError::MatchNotFound(match_token.to_owned()))?;
@@ -643,7 +645,7 @@ async fn admit_match_command(
          FROM umvc3_matches WHERE match_token=$1 FOR UPDATE",
     )
     .bind(match_token)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut tx)
     .await
     .map_err(db_error)?
     .ok_or_else(|| command_error("match_state_mismatch"))?;
@@ -680,14 +682,14 @@ async fn admit_match_command(
     .bind(command.kind())
     .bind(payload)
     .bind(payload_hash)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(db_error)?;
     sqlx::query(
         "UPDATE umvc3_matches SET next_command_sequence=next_command_sequence+1 WHERE match_token=$1",
     )
     .bind(match_token)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
@@ -816,7 +818,7 @@ async fn drain_one_match_command(
          ORDER BY match_sequence ASC LIMIT 1 FOR UPDATE",
     )
     .bind(match_token)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut tx)
     .await
     .map_err(db_error)?;
     let Some(command) = command else {
@@ -871,7 +873,7 @@ async fn drain_one_match_command(
     .bind(&command.session_kind)
     .bind(command.session_id)
     .bind(command.command_id)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
@@ -898,13 +900,13 @@ async fn apply_match_command(
             if actor_is_a {
                 sqlx::query("UPDATE matches SET accepted_a=TRUE WHERE match_token=$1")
                     .bind(&matched.match_token)
-                    .execute(&mut **tx)
+                    .execute(&mut *tx)
                     .await
                     .map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
             } else {
                 sqlx::query("UPDATE matches SET accepted_b=TRUE WHERE match_token=$1")
                     .bind(&matched.match_token)
-                    .execute(&mut **tx)
+                    .execute(&mut *tx)
                     .await
                     .map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
             }
@@ -950,7 +952,7 @@ async fn apply_match_command(
                 .bind(new_attempt)
                 .bind(&lobby_id)
                 .bind(state.config.umvc3_connect_timeout_secs as f64)
-                .fetch_one(&mut **tx)
+                .fetch_one(&mut *tx)
                 .await
                 .map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
                 umvc3.attempt_id = new_attempt;
@@ -971,13 +973,13 @@ async fn apply_match_command(
                 }
                 if actor_is_a {
                     sqlx::query("UPDATE umvc3_matches SET trying_a=TRUE,lobby_id=$2,lobby_reported_at=NOW() WHERE match_token=$1")
-                        .bind(&matched.match_token).bind(&lobby_id).execute(&mut **tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
+                        .bind(&matched.match_token).bind(&lobby_id).execute(&mut *tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
                     umvc3.trying_a = true;
                     umvc3.lobby_id = lobby_id.clone();
                     emit_simple_participant_event(tx, matched, Some(inbox.user_id), "lobby_published", json!({"lobby_id":lobby_id,"attempt_id":attempt_id})).await?;
                 } else {
                     sqlx::query("UPDATE umvc3_matches SET trying_b=TRUE WHERE match_token=$1")
-                        .bind(&matched.match_token).execute(&mut **tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
+                        .bind(&matched.match_token).execute(&mut *tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
                     umvc3.trying_b = true;
                 }
                 if umvc3.trying_a && umvc3.trying_b {
@@ -994,12 +996,12 @@ async fn apply_match_command(
             }
             if actor_is_a {
                 sqlx::query("UPDATE umvc3_matches SET connect_local_a=connect_local_a OR $2,connect_peer_a=connect_peer_a OR $3 WHERE match_token=$1")
-                    .bind(&matched.match_token).bind(local_reached).bind(peer_reached).execute(&mut **tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
+                    .bind(&matched.match_token).bind(local_reached).bind(peer_reached).execute(&mut *tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
                 umvc3.connect_local_a |= local_reached;
                 umvc3.connect_peer_a |= peer_reached;
             } else {
                 sqlx::query("UPDATE umvc3_matches SET connect_local_b=connect_local_b OR $2,connect_peer_b=connect_peer_b OR $3 WHERE match_token=$1")
-                    .bind(&matched.match_token).bind(local_reached).bind(peer_reached).execute(&mut **tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
+                    .bind(&matched.match_token).bind(local_reached).bind(peer_reached).execute(&mut *tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
                 umvc3.connect_local_b |= local_reached;
                 umvc3.connect_peer_b |= peer_reached;
             }
@@ -1015,18 +1017,18 @@ async fn apply_match_command(
                 return Err("match_state_mismatch");
             }
             if actor_is_a {
-                sqlx::query("UPDATE umvc3_matches SET ready_a=TRUE WHERE match_token=$1").bind(&matched.match_token).execute(&mut **tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
+                sqlx::query("UPDATE umvc3_matches SET ready_a=TRUE WHERE match_token=$1").bind(&matched.match_token).execute(&mut *tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
                 umvc3.ready_a = true;
             } else {
-                sqlx::query("UPDATE umvc3_matches SET ready_b=TRUE WHERE match_token=$1").bind(&matched.match_token).execute(&mut **tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
+                sqlx::query("UPDATE umvc3_matches SET ready_b=TRUE WHERE match_token=$1").bind(&matched.match_token).execute(&mut *tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
                 umvc3.ready_b = true;
             }
             if umvc3.ready_a && umvc3.ready_b {
                 sqlx::query("UPDATE matches SET status='Playing',started_at=COALESCE(started_at,NOW()) WHERE match_token=$1")
-                    .bind(&matched.match_token).execute(&mut **tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
+                    .bind(&matched.match_token).execute(&mut *tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
                 lock_participant_states(tx, matched).await?;
                 sqlx::query("UPDATE player_state SET state='InMatch' WHERE user_id=ANY($1)")
-                    .bind(&vec![matched.player_a, matched.player_b]).execute(&mut **tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
+                    .bind(&vec![matched.player_a, matched.player_b]).execute(&mut *tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
                 transition_phase(state, tx, matched, umvc3, Umvc3Phase::Playing).await?;
             }
         }
@@ -1042,7 +1044,7 @@ async fn apply_match_command(
             .bind(&matched.match_token).bind(inbox.user_id)
             .bind(match outcome { RelativeOutcome::Win=>"win",RelativeOutcome::Loss=>"loss",RelativeOutcome::Draw=>"draw" })
             .bind(score).bind(checksum).bind(end_frame.map(|frame| frame as i64))
-            .execute(&mut **tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
+            .execute(&mut *tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
             if inserted.rows_affected() == 0 {
                 return Err("duplicate_report");
             }
@@ -1064,11 +1066,11 @@ async fn apply_match_command(
             }
             if actor_is_a {
                 sqlx::query("UPDATE umvc3_matches SET abandon_vote_a=COALESCE(abandon_vote_a,$2),abandon_vote_a_at=COALESCE(abandon_vote_a_at,NOW()) WHERE match_token=$1")
-                    .bind(&matched.match_token).bind(target_id).execute(&mut **tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
+                    .bind(&matched.match_token).bind(target_id).execute(&mut *tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
                 umvc3.abandon_vote_a = Some(target_id);
             } else {
                 sqlx::query("UPDATE umvc3_matches SET abandon_vote_b=COALESCE(abandon_vote_b,$2),abandon_vote_b_at=COALESCE(abandon_vote_b_at,NOW()) WHERE match_token=$1")
-                    .bind(&matched.match_token).bind(target_id).execute(&mut **tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
+                    .bind(&matched.match_token).bind(target_id).execute(&mut *tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
                 umvc3.abandon_vote_b = Some(target_id);
             }
             if phase == Umvc3Phase::Playing {
@@ -1092,7 +1094,7 @@ async fn resolve_evidence(
     let reports = sqlx::query_as::<_, (Uuid, String, Option<String>, Option<String>, Option<i64>)>(
         "SELECT reporting_player,outcome,score,checksum,end_frame FROM match_reports WHERE match_token=$1 ORDER BY reporting_player",
     )
-    .bind(&matched.match_token).fetch_all(&mut **tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
+    .bind(&matched.match_token).fetch_all(&mut *tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
     let normalized = reports.iter().map(|(reporter,outcome,score,checksum,end_frame)| {
         let opponent = if *reporter == matched.player_a { matched.player_b } else { matched.player_a };
         let winner = match outcome.as_str() { "win"=>Some(*reporter), "loss"=>Some(opponent), _=>None };
@@ -1175,7 +1177,7 @@ async fn transition_phase(
          WHERE match_token=$1 RETURNING phase_version,phase_deadline",
     )
     .bind(&matched.match_token).bind(next.as_str()).bind(timeout as f64)
-    .fetch_one(&mut **tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
+    .fetch_one(&mut *tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
     umvc3.phase = next.as_str().to_owned();
     umvc3.phase_version = version;
     umvc3.phase_deadline = deadline;
@@ -1192,7 +1194,7 @@ async fn lock_match(
         "SELECT match_token,player_a,player_b,game_mode,player_a_difficulty,player_b_difficulty,accepted_a,accepted_b \
          FROM matches WHERE match_token=$1 FOR UPDATE",
     )
-    .bind(match_token).fetch_optional(&mut **tx).await.map_err(db_error)?
+    .bind(match_token).fetch_optional(&mut *tx).await.map_err(db_error)?
     .ok_or_else(|| LobbyError::MatchNotFound(match_token.to_owned()))
 }
 
@@ -1204,7 +1206,7 @@ async fn lock_umvc3(
         "SELECT phase,phase_version,phase_deadline,attempt_id,lobby_id,trying_a,trying_b,connect_local_a,connect_peer_a,connect_local_b,connect_peer_b,ready_a,ready_b,abandon_vote_a,abandon_vote_b \
          FROM umvc3_matches WHERE match_token=$1 FOR UPDATE",
     )
-    .bind(match_token).fetch_optional(&mut **tx).await.map_err(db_error)?
+    .bind(match_token).fetch_optional(&mut *tx).await.map_err(db_error)?
     .ok_or_else(|| command_error("match_state_mismatch"))
 }
 
@@ -1215,7 +1217,7 @@ async fn lock_participant_states(
     let mut ids = vec![matched.player_a, matched.player_b];
     ids.sort_unstable();
     sqlx::query("SELECT user_id FROM player_state WHERE user_id=ANY($1) ORDER BY user_id FOR UPDATE")
-        .bind(ids).fetch_all(&mut **tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
+        .bind(ids).fetch_all(&mut *tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
     Ok(())
 }
 
@@ -1232,13 +1234,13 @@ async fn terminal_unrated(
     let mut ids = vec![matched.player_a, matched.player_b];
     ids.sort_unstable();
     sqlx::query("SELECT user_id FROM matchmaking_queue WHERE user_id=ANY($1) ORDER BY user_id FOR UPDATE")
-        .bind(&ids).fetch_all(&mut **tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
+        .bind(&ids).fetch_all(&mut *tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
 
     let original_times = sqlx::query_as::<_, (DateTime<Utc>, DateTime<Utc>)>(
         "SELECT original_queued_at_a,original_queued_at_b FROM umvc3_matches WHERE match_token=$1",
     )
     .bind(&matched.match_token)
-    .fetch_one(&mut **tx)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
     for (user_id, should_requeue, difficulty, queued_at) in [
@@ -1249,9 +1251,9 @@ async fn terminal_unrated(
             let mu: f64 = sqlx::query_scalar(
                 "INSERT INTO ratings(user_id,game_mode,mu,sigma,last_updated) VALUES($1,$2,25.0,25.0/3.0,NOW()) \
                  ON CONFLICT(user_id,game_mode) DO UPDATE SET game_mode=EXCLUDED.game_mode RETURNING mu",
-            ).bind(user_id).bind(&matched.game_mode).fetch_one(&mut **tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
+            ).bind(user_id).bind(&matched.game_mode).fetch_one(&mut *tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
             sqlx::query("DELETE FROM matchmaking_queue WHERE user_id=$1 AND game_mode<>$2")
-                .bind(user_id).bind(&matched.game_mode).execute(&mut **tx)
+                .bind(user_id).bind(&matched.game_mode).execute(&mut *tx)
                 .await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
             sqlx::query(
                 "INSERT INTO matchmaking_queue(user_id,game_mode,match_difficulty,mu,queued_at,lease_expires_at) \
@@ -1259,17 +1261,17 @@ async fn terminal_unrated(
                  ON CONFLICT(user_id,game_mode) DO UPDATE SET match_difficulty=EXCLUDED.match_difficulty,mu=EXCLUDED.mu, \
                  queued_at=LEAST(matchmaking_queue.queued_at,EXCLUDED.queued_at),lease_expires_at=EXCLUDED.lease_expires_at",
             ).bind(user_id).bind(&matched.game_mode).bind(difficulty).bind(mu).bind(queued_at)
-             .bind(state.config.ranked_queue_lease_secs as f64).execute(&mut **tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
+             .bind(state.config.ranked_queue_lease_secs as f64).execute(&mut *tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
         }
         sqlx::query(
             "UPDATE player_state SET state=$2,active_match_token=NULL WHERE user_id=$1 AND active_match_token=$3",
         ).bind(user_id).bind(if should_requeue {"Queueing"} else {"InMenus"}).bind(&matched.match_token)
-         .execute(&mut **tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
+         .execute(&mut *tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
     }
     sqlx::query("UPDATE matches SET status='Resolved',ended_at=NOW() WHERE match_token=$1")
-        .bind(&matched.match_token).execute(&mut **tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
+        .bind(&matched.match_token).execute(&mut *tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
     sqlx::query("UPDATE umvc3_matches SET phase='Terminal',terminal_reason=$2,phase_version=phase_version+1,phase_deadline=NULL WHERE match_token=$1")
-        .bind(&matched.match_token).bind(reason).execute(&mut **tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
+        .bind(&matched.match_token).bind(reason).execute(&mut *tx).await.map_err(|error| { tracing::warn!(line = line!(), %error, "ranked command database error"); "database_error" })?;
     umvc3.phase = "Terminal".to_owned();
     umvc3.phase_version += 1;
     emit_simple_participant_event(tx, matched, None, event_type, json!({"terminal_reason":reason,"requeue":{"player_a":requeue.player_a,"player_b":requeue.player_b}})).await
@@ -1302,20 +1304,20 @@ pub async fn emit_recipient_events(
     let ids: Vec<Uuid> = events.iter().map(|event| event.0).collect();
     for id in &ids {
         sqlx::query("INSERT INTO event_recipient_counters(recipient_user_id,next_sequence) VALUES($1,1) ON CONFLICT DO NOTHING")
-            .bind(id).execute(&mut **tx).await.map_err(db_error)?;
+            .bind(id).execute(&mut *tx).await.map_err(db_error)?;
     }
     sqlx::query("SELECT recipient_user_id FROM event_recipient_counters WHERE recipient_user_id=ANY($1) ORDER BY recipient_user_id FOR UPDATE")
-        .bind(&ids).fetch_all(&mut **tx).await.map_err(db_error)?;
+        .bind(&ids).fetch_all(&mut *tx).await.map_err(db_error)?;
 
     let mut sequences = Vec::with_capacity(events.len());
     for (recipient, event_type, payload) in events {
         let sequence: i64 = sqlx::query_scalar(
             "UPDATE event_recipient_counters SET next_sequence=next_sequence+1 WHERE recipient_user_id=$1 RETURNING next_sequence-1",
-        ).bind(recipient).fetch_one(&mut **tx).await.map_err(db_error)?;
+        ).bind(recipient).fetch_one(&mut *tx).await.map_err(db_error)?;
         sqlx::query(
             "INSERT INTO match_events(match_token,event_type,actor_user_id,recipient_user_id,recipient_sequence,payload) VALUES($1,$2,$3,$4,$5,$6)",
         ).bind(match_token).bind(event_type).bind(actor).bind(recipient).bind(sequence).bind(payload)
-         .execute(&mut **tx).await.map_err(db_error)?;
+         .execute(&mut *tx).await.map_err(db_error)?;
         sequences.push(sequence);
     }
     Ok(sequences)
@@ -1324,64 +1326,64 @@ pub async fn emit_recipient_events(
 async fn drain_one_user_command(state: &Arc<AppState>, user_id: Uuid) -> Result<bool, LobbyError> {
     let mut tx = pool(state).begin().await.map_err(db_error)?;
     sqlx::query("SELECT next_sequence FROM command_user_counters WHERE user_id=$1 FOR UPDATE")
-        .bind(user_id).fetch_one(&mut *tx).await.map_err(db_error)?;
+        .bind(user_id).fetch_one(&mut tx).await.map_err(db_error)?;
     let command = sqlx::query_as::<_, InboxRow>(
         "SELECT receipt,session_kind,session_id,command_id,user_id,payload \
          FROM command_inbox WHERE user_id=$1 AND user_sequence IS NOT NULL AND status='pending' \
          ORDER BY user_sequence LIMIT 1 FOR UPDATE",
-    ).bind(user_id).fetch_optional(&mut *tx).await.map_err(db_error)?;
+    ).bind(user_id).fetch_optional(&mut tx).await.map_err(db_error)?;
     let Some(command) = command else { tx.rollback().await.map_err(db_error)?; return Ok(false); };
     let ranked: RankedCommand = serde_json::from_value(command.payload.clone())
         .map_err(|error| LobbyError::Database(format!("invalid persisted ranked command: {error}")))?;
 
     sqlx::query("SELECT user_id FROM player_state WHERE user_id=$1 ORDER BY user_id FOR UPDATE")
-        .bind(user_id).fetch_optional(&mut *tx).await.map_err(db_error)?
+        .bind(user_id).fetch_optional(&mut tx).await.map_err(db_error)?
         .ok_or(LobbyError::PlayerNotFound(user_id))?;
     sqlx::query("SELECT user_id FROM matchmaking_queue WHERE user_id=$1 ORDER BY user_id FOR UPDATE")
-        .bind(user_id).fetch_optional(&mut *tx).await.map_err(db_error)?;
+        .bind(user_id).fetch_optional(&mut tx).await.map_err(db_error)?;
 
     let result: Result<(), &'static str> = match ranked {
         RankedCommand::Queue { mode, difficulty } => {
             let active: Option<String> = sqlx::query_scalar("SELECT active_match_token FROM player_state WHERE user_id=$1")
-                .bind(user_id).fetch_one(&mut *tx).await.map_err(db_error)?;
+                .bind(user_id).fetch_one(&mut tx).await.map_err(db_error)?;
             let other: Option<String> = sqlx::query_scalar("SELECT game_mode FROM matchmaking_queue WHERE user_id=$1 AND game_mode<>$2")
-                .bind(user_id).bind(&mode).fetch_optional(&mut *tx).await.map_err(db_error)?;
+                .bind(user_id).bind(&mode).fetch_optional(&mut tx).await.map_err(db_error)?;
             if active.is_some() { Err("match_state_mismatch") }
             else if other.is_some() { Err("already_queued") }
             else {
                 let mu: f64 = sqlx::query_scalar(
                     "INSERT INTO ratings(user_id,game_mode,mu,sigma,last_updated) VALUES($1,$2,25.0,25.0/3.0,NOW()) \
                      ON CONFLICT(user_id,game_mode) DO UPDATE SET game_mode=EXCLUDED.game_mode RETURNING mu",
-                ).bind(user_id).bind(&mode).fetch_one(&mut *tx).await.map_err(db_error)?;
+                ).bind(user_id).bind(&mode).fetch_one(&mut tx).await.map_err(db_error)?;
                 sqlx::query(
                     "INSERT INTO matchmaking_queue(user_id,game_mode,match_difficulty,mu,queued_at,lease_expires_at) \
                      VALUES($1,$2,$3,$4,NOW(),NOW()+make_interval(secs=>$5)) \
                      ON CONFLICT(user_id,game_mode) DO UPDATE SET match_difficulty=EXCLUDED.match_difficulty,mu=EXCLUDED.mu,lease_expires_at=EXCLUDED.lease_expires_at",
                 ).bind(user_id).bind(mode).bind(format!("{difficulty:?}").to_lowercase()).bind(mu)
-                 .bind(state.config.ranked_queue_lease_secs as f64).execute(&mut *tx).await.map_err(db_error)?;
+                 .bind(state.config.ranked_queue_lease_secs as f64).execute(&mut tx).await.map_err(db_error)?;
                 sqlx::query("UPDATE player_state SET state='Queueing',last_heartbeat=NOW() WHERE user_id=$1")
-                    .bind(user_id).execute(&mut *tx).await.map_err(db_error)?;
+                    .bind(user_id).execute(&mut tx).await.map_err(db_error)?;
                 Ok(())
             }
         }
         RankedCommand::CancelQueue => {
-            sqlx::query("DELETE FROM matchmaking_queue WHERE user_id=$1 AND game_mode='umvc3_1v1'").bind(user_id).execute(&mut *tx).await.map_err(db_error)?;
+            sqlx::query("DELETE FROM matchmaking_queue WHERE user_id=$1 AND game_mode='umvc3_1v1'").bind(user_id).execute(&mut tx).await.map_err(db_error)?;
             sqlx::query("UPDATE player_state SET state='InMenus' WHERE user_id=$1 AND active_match_token IS NULL AND NOT EXISTS(SELECT 1 FROM matchmaking_queue WHERE user_id=$1)")
-                .bind(user_id).execute(&mut *tx).await.map_err(db_error)?;
+                .bind(user_id).execute(&mut tx).await.map_err(db_error)?;
             Ok(())
         }
         RankedCommand::Heartbeat => {
             sqlx::query("UPDATE player_state SET last_heartbeat=NOW() WHERE user_id=$1")
-                .bind(user_id).execute(&mut *tx).await.map_err(db_error)?;
+                .bind(user_id).execute(&mut tx).await.map_err(db_error)?;
             if SessionKind::parse(&command.session_kind) == SessionKind::Native {
                 sqlx::query("UPDATE native_sessions SET last_seen_at=NOW() WHERE session_id=$1 AND user_id=$2 AND revoked_at IS NULL AND expires_at>NOW()")
-                    .bind(command.session_id).bind(user_id).execute(&mut *tx).await.map_err(db_error)?;
+                    .bind(command.session_id).bind(user_id).execute(&mut tx).await.map_err(db_error)?;
             }
             sqlx::query(
                 "UPDATE matchmaking_queue SET lease_expires_at=NOW()+make_interval(secs=>$2) \
                  WHERE user_id=$1 AND game_mode='umvc3_1v1' AND lease_expires_at IS NOT NULL",
             ).bind(user_id).bind(state.config.ranked_queue_lease_secs as f64)
-             .execute(&mut *tx).await.map_err(db_error)?;
+             .execute(&mut tx).await.map_err(db_error)?;
             Ok(())
         }
         _ => Err("match_state_mismatch"),
@@ -1389,7 +1391,7 @@ async fn drain_one_user_command(state: &Arc<AppState>, user_id: Uuid) -> Result<
     let (status, code) = match result { Ok(())=>(CommandStatus::Applied,None),Err(code)=>(CommandStatus::Rejected,Some(code)) };
     sqlx::query("UPDATE command_inbox SET status=$1,error_code=$2,processed_at=NOW() WHERE session_kind=$3 AND session_id=$4 AND command_id=$5")
         .bind(status.as_str()).bind(code).bind(&command.session_kind).bind(command.session_id).bind(command.command_id)
-        .execute(&mut *tx).await.map_err(db_error)?;
+        .execute(&mut tx).await.map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     Ok(true)
 }
@@ -1408,7 +1410,7 @@ pub async fn expire(
     let mut tx = pool(state).begin().await.map_err(db_error)?;
     let matched = lock_match(&mut tx, match_token).await?;
     let mut umvc3 = lock_umvc3(&mut tx, match_token).await?;
-    let now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()").fetch_one(&mut *tx).await.map_err(db_error)?;
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()").fetch_one(&mut tx).await.map_err(db_error)?;
     let phase = Umvc3Phase::parse(&umvc3.phase);
     if phase != Umvc3Phase::Terminal
         && umvc3.phase_version == expected_phase_version
@@ -1459,7 +1461,7 @@ pub async fn expire(
     load_match_state(pool(state), match_token).await
 }
 
-async fn load_match_state(pool: &PgPool, match_token: &str) -> Result<DrainMatchState, LobbyError> {
+async fn load_match_state(pool: &Db, match_token: &str) -> Result<DrainMatchState, LobbyError> {
     let row = sqlx::query(
         "SELECT phase,phase_version,phase_deadline,attempt_id,NOW() AS db_now FROM umvc3_matches WHERE match_token=$1",
     ).bind(match_token).fetch_optional(pool).await.map_err(db_error)?
@@ -1499,13 +1501,13 @@ pub async fn get_events(state: &Arc<AppState>, user_id: Uuid, after: i64) -> Res
 pub async fn get_ranked_snapshot(state: &Arc<AppState>, user_id: Uuid) -> Result<RankedSnapshot, LobbyError> {
     let mut tx = pool(state).begin().await.map_err(db_error)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        .execute(&mut *tx).await.map_err(db_error)?;
+        .execute(&mut tx).await.map_err(db_error)?;
     let cursor: i64 = sqlx::query_scalar(
         "SELECT COALESCE((SELECT next_sequence-1 FROM event_recipient_counters WHERE recipient_user_id=$1),0)",
-    ).bind(user_id).fetch_one(&mut *tx).await.map_err(db_error)?;
+    ).bind(user_id).fetch_one(&mut tx).await.map_err(db_error)?;
     let queue_row = sqlx::query_as::<_, (String,String,DateTime<Utc>,Option<DateTime<Utc>>)>(
         "SELECT game_mode,match_difficulty,queued_at,lease_expires_at FROM matchmaking_queue WHERE user_id=$1 AND game_mode='umvc3_1v1' ORDER BY queued_at LIMIT 1",
-    ).bind(user_id).fetch_optional(&mut *tx).await.map_err(db_error)?;
+    ).bind(user_id).fetch_optional(&mut tx).await.map_err(db_error)?;
     let queue = queue_row.map(|(mode,difficulty,queued_at,lease_expires_at)| RankedQueueSnapshot {
         mode,difficulty:parse_difficulty(&difficulty),queued_at,lease_expires_at,
     });
@@ -1517,7 +1519,7 @@ pub async fn get_ranked_snapshot(state: &Arc<AppState>, user_id: Uuid) -> Result
          FROM player_state ps JOIN matches m ON m.match_token=ps.active_match_token \
          JOIN umvc3_matches u ON u.match_token=m.match_token LEFT JOIN match_results r ON r.match_token=m.match_token \
          WHERE ps.user_id=$1",
-    ).bind(user_id).fetch_optional(&mut *tx).await.map_err(db_error)?;
+    ).bind(user_id).fetch_optional(&mut tx).await.map_err(db_error)?;
     let active_match = active_row.map(|row| {
         let player_a: Uuid = row.get("player_a");
         let player_b: Uuid = row.get("player_b");
@@ -1540,7 +1542,7 @@ pub async fn get_ranked_snapshot(state: &Arc<AppState>, user_id: Uuid) -> Result
     let receipt_rows = sqlx::query_as::<_, (Uuid,String,String,Option<String>,Option<i64>,DateTime<Utc>)>(
         "SELECT receipt,session_kind,status,error_code,processed_event_sequence,received_at FROM command_inbox \
          WHERE user_id=$1 ORDER BY received_at DESC,receipt DESC LIMIT $2",
-    ).bind(user_id).bind(RECEIPTS_PAGE_SIZE).fetch_all(&mut *tx).await.map_err(db_error)?;
+    ).bind(user_id).bind(RECEIPTS_PAGE_SIZE).fetch_all(&mut tx).await.map_err(db_error)?;
     let receipts = receipt_rows.into_iter().map(|(receipt,session_kind,status,error_code,processed_event_sequence,received_at)| RankedReceiptSnapshot {
         receipt,session_kind:SessionKind::parse(&session_kind),status:CommandStatus::parse(&status),error_code,processed_event_sequence,received_at,
     }).collect();

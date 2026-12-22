@@ -107,9 +107,9 @@ impl PostgresStore {
 
     pub async fn revoke_all_sessions(&self, user_id: uuid::Uuid) -> Result<()> {
         let mut tx=self.pool.begin().await.map_err(map_db_error)?;
-        sqlx::query("UPDATE browser_sessions SET revoked_at=COALESCE(revoked_at,NOW()) WHERE user_id=$1").bind(user_id).execute(&mut *tx).await.map_err(map_db_error)?;
-        sqlx::query("UPDATE native_sessions SET revoked_at=COALESCE(revoked_at,NOW()) WHERE user_id=$1").bind(user_id).execute(&mut *tx).await.map_err(map_db_error)?;
-        sqlx::query("UPDATE users SET token_version=token_version+1 WHERE id=$1").bind(user_id).execute(&mut *tx).await.map_err(map_db_error)?;
+        sqlx::query("UPDATE browser_sessions SET revoked_at=COALESCE(revoked_at,NOW()) WHERE user_id=$1").bind(user_id).execute(&mut tx).await.map_err(map_db_error)?;
+        sqlx::query("UPDATE native_sessions SET revoked_at=COALESCE(revoked_at,NOW()) WHERE user_id=$1").bind(user_id).execute(&mut tx).await.map_err(map_db_error)?;
+        sqlx::query("UPDATE users SET token_version=token_version+1 WHERE id=$1").bind(user_id).execute(&mut tx).await.map_err(map_db_error)?;
         tx.commit().await.map_err(map_db_error)?; Ok(())
     }
 
@@ -128,10 +128,10 @@ impl PostgresStore {
         let mut tx=self.pool.begin().await.map_err(map_db_error)?;
         let row=sqlx::query_as::<_,(String,String,Option<String>,Vec<u8>)>(
             "SELECT provider,return_to,code_verifier,browser_nonce_hash FROM oauth_login_states WHERE state_hash=$1 AND consumed_at IS NULL AND expires_at>NOW() FOR UPDATE",
-        ).bind(token_hash(state)).fetch_optional(&mut *tx).await.map_err(map_db_error)?;
+        ).bind(token_hash(state)).fetch_optional(&mut tx).await.map_err(map_db_error)?;
         let Some((stored_provider,return_to,code_verifier,nonce_hash))=row else { tx.rollback().await.map_err(map_db_error)?; return Ok(None) };
         if stored_provider!=provider || nonce_hash!=token_hash(browser_nonce) { tx.rollback().await.map_err(map_db_error)?; return Ok(None) }
-        sqlx::query("UPDATE oauth_login_states SET consumed_at=NOW() WHERE state_hash=$1").bind(token_hash(state)).execute(&mut *tx).await.map_err(map_db_error)?;
+        sqlx::query("UPDATE oauth_login_states SET consumed_at=NOW() WHERE state_hash=$1").bind(token_hash(state)).execute(&mut tx).await.map_err(map_db_error)?;
         tx.commit().await.map_err(map_db_error)?;
         Ok(Some(OAuthLoginState{provider:stored_provider,return_to,code_verifier}))
     }
@@ -155,7 +155,7 @@ impl PostgresStore {
         )
         .bind(session_id)
         .bind(user_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut tx)
         .await
         .map_err(map_db_error)?;
         if !live_session {
@@ -166,7 +166,7 @@ impl PostgresStore {
             "SELECT EXISTS(SELECT 1 FROM accounts WHERE user_id=$1 AND provider='steam')",
         )
         .bind(user_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut tx)
         .await
         .map_err(map_db_error)?;
         if !has_steam {
@@ -178,7 +178,7 @@ impl PostgresStore {
             "SELECT display_name,consumed_at IS NULL,expires_at>NOW() FROM provider_sessions WHERE nonce_hash=$1 AND provider='discord' FOR UPDATE",
         )
         .bind(&proof_hash)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut tx)
         .await
         .map_err(map_db_error)?;
         let Some((name, unconsumed, live)) = row else {
@@ -199,7 +199,7 @@ impl PostgresStore {
         .bind(user_id)
         .bind(proof_hash)
         .bind(session_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut tx)
         .await
         .map_err(map_db_error)?;
         tx.commit().await.map_err(map_db_error)?;
@@ -241,7 +241,7 @@ impl PostgresStore {
             "SELECT h.native_session_id,ns.user_id FROM oauth_handoffs h JOIN native_sessions ns ON ns.session_id=h.native_session_id WHERE h.state_hash=$1 AND h.provider='discord' AND h.consumed_at IS NULL AND h.expires_at>NOW() AND ns.revoked_at IS NULL AND ns.expires_at>NOW() FOR UPDATE OF h,ns",
         )
         .bind(&state_hash)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut tx)
         .await
         .map_err(map_db_error)?;
         let Some((session_id, user_id)) = row else {
@@ -256,7 +256,7 @@ impl PostgresStore {
         .bind(&proof_hash)
         .bind(provider_uid)
         .bind(display_name)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(map_db_error)?;
         let intent_id = sqlx::query_scalar(
@@ -265,12 +265,12 @@ impl PostgresStore {
         .bind(user_id)
         .bind(proof_hash)
         .bind(session_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut tx)
         .await
         .map_err(map_db_error)?;
         sqlx::query("UPDATE oauth_handoffs SET consumed_at=NOW() WHERE state_hash=$1")
             .bind(state_hash)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(map_db_error)?;
         tx.commit().await.map_err(map_db_error)?;
@@ -291,7 +291,7 @@ impl PostgresStore {
         )
         .bind(id)
         .bind(user_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut tx)
         .await
         .map_err(map_db_error)?;
         let Some((stored_kind, bsid, nsid, proof_hash, provider_uid, status, intent_live, proof_live, proof_unconsumed)) = intent else {
@@ -323,7 +323,7 @@ impl PostgresStore {
         }
         .bind(session_id)
         .bind(user_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut tx)
         .await
         .map_err(map_db_error)?;
         if !session_live {
@@ -334,7 +334,7 @@ impl PostgresStore {
             "SELECT EXISTS(SELECT 1 FROM accounts WHERE user_id=$1 AND provider='steam')",
         )
         .bind(user_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut tx)
         .await
         .map_err(map_db_error)?;
         if !steam {
@@ -342,9 +342,9 @@ impl PostgresStore {
             return Ok(Err("steam_required"));
         }
         let owner = sqlx::query_as::<_, (uuid::Uuid,)>("SELECT user_id FROM accounts WHERE provider='discord' AND provider_uid=$1 FOR UPDATE")
-            .bind(&provider_uid).fetch_optional(&mut *tx).await.map_err(map_db_error)?;
+            .bind(&provider_uid).fetch_optional(&mut tx).await.map_err(map_db_error)?;
         let existing = sqlx::query_as::<_, (String,)>("SELECT provider_uid FROM accounts WHERE user_id=$1 AND provider='discord' FOR UPDATE")
-            .bind(user_id).fetch_optional(&mut *tx).await.map_err(map_db_error)?;
+            .bind(user_id).fetch_optional(&mut tx).await.map_err(map_db_error)?;
         if owner.is_some_and(|r| r.0 != user_id)
             || existing.as_ref().is_some_and(|r| r.0 != provider_uid)
         {
@@ -352,15 +352,15 @@ impl PostgresStore {
             return Ok(Err("ownership_conflict"));
         }
         if owner.is_none() {
-            sqlx::query("SAVEPOINT discord_link_insert").execute(&mut *tx).await.map_err(map_db_error)?;
+            sqlx::query("SAVEPOINT discord_link_insert").execute(&mut tx).await.map_err(map_db_error)?;
             let inserted = sqlx::query("INSERT INTO accounts(provider,provider_uid,user_id,last_login_at,linked_at) VALUES('discord',$1,$2,NOW(),NOW())")
-                .bind(&provider_uid).bind(user_id).execute(&mut *tx).await;
+                .bind(&provider_uid).bind(user_id).execute(&mut tx).await;
             if inserted.is_err() {
-                sqlx::query("ROLLBACK TO SAVEPOINT discord_link_insert").execute(&mut *tx).await.map_err(map_db_error)?;
+                sqlx::query("ROLLBACK TO SAVEPOINT discord_link_insert").execute(&mut tx).await.map_err(map_db_error)?;
                 let canonical = sqlx::query_as::<_, (uuid::Uuid,)>("SELECT user_id FROM accounts WHERE provider='discord' AND provider_uid=$1 FOR UPDATE")
-                    .bind(&provider_uid).fetch_optional(&mut *tx).await.map_err(map_db_error)?;
+                    .bind(&provider_uid).fetch_optional(&mut tx).await.map_err(map_db_error)?;
                 let current = sqlx::query_as::<_, (String,)>("SELECT provider_uid FROM accounts WHERE user_id=$1 AND provider='discord' FOR UPDATE")
-                    .bind(user_id).fetch_optional(&mut *tx).await.map_err(map_db_error)?;
+                    .bind(user_id).fetch_optional(&mut tx).await.map_err(map_db_error)?;
                 if canonical.is_none_or(|r| r.0 != user_id)
                     || current.is_none_or(|r| r.0 != provider_uid)
                 {
@@ -370,17 +370,17 @@ impl PostgresStore {
             }
         }
         sqlx::query("UPDATE provider_sessions SET consumed_at=NOW() WHERE nonce_hash=$1 AND consumed_at IS NULL")
-            .bind(proof_hash).execute(&mut *tx).await.map_err(map_db_error)?;
+            .bind(proof_hash).execute(&mut tx).await.map_err(map_db_error)?;
         sqlx::query("UPDATE link_intents SET status='committed' WHERE id=$1 AND status='pending'")
-            .bind(id).execute(&mut *tx).await.map_err(map_db_error)?;
+            .bind(id).execute(&mut tx).await.map_err(map_db_error)?;
         tx.commit().await.map_err(map_db_error)?;
         Ok(Ok(()))
     }
 
     pub async fn revoke_discord_link(&self,user_id:uuid::Uuid)->Result<()> {
         let mut tx=self.pool.begin().await.map_err(map_db_error)?;
-        sqlx::query("DELETE FROM accounts WHERE user_id=$1 AND provider='discord'").bind(user_id).execute(&mut *tx).await.map_err(map_db_error)?;
-        sqlx::query("UPDATE browser_sessions SET revoked_at=COALESCE(revoked_at,NOW()) WHERE user_id=$1 AND auth_provider='discord'").bind(user_id).execute(&mut *tx).await.map_err(map_db_error)?;
+        sqlx::query("DELETE FROM accounts WHERE user_id=$1 AND provider='discord'").bind(user_id).execute(&mut tx).await.map_err(map_db_error)?;
+        sqlx::query("UPDATE browser_sessions SET revoked_at=COALESCE(revoked_at,NOW()) WHERE user_id=$1 AND auth_provider='discord'").bind(user_id).execute(&mut tx).await.map_err(map_db_error)?;
         tx.commit().await.map_err(map_db_error)?; Ok(())
     }
 }
