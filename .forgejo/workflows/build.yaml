@@ -1,0 +1,168 @@
+name: server
+
+# main and pull requests build, test and push an image. A push to `production` also deploys it:
+#   git push origin origin/main:production
+on:
+  push:
+    branches: ["main", "production"]
+  pull_request:
+    branches: ["main"]
+
+concurrency:
+  group: "steam-lobby-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  registry: registry.ts.2143.me/2143-labs
+  repo: steam-lobby
+
+jobs:
+  build:
+    runs-on: [self-hosted, nixos]
+    timeout-minutes: 30
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    enable-openid-connect: true
+    outputs:
+      tag: ${{ steps.image.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Workspace/Dockerfile parity
+        shell: bash
+        run: ./scripts/check-dockerfile-members.sh
+
+      # Every job here runs as the same user, so the login goes into a job-private DOCKER_CONFIG,
+      # which the last step removes.
+      - name: Log in to the registry
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-config"; mkdir -p "$DOCKER_CONFIG"
+          echo "DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
+          c=$(mktemp); trap 'rm -f "$c"' EXIT
+          scripts/ci-openbao-read.sh steam-lobby-ci-registry john2143-com/default/zot-steam-lobby-ci "$c"
+          jq -j .token "$c" | docker login registry.ts.2143.me -u "$(jq -r .username "$c")" --password-stdin
+
+      - name: Build, push, and resolve digest
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || '' }}"
+          # 1000 + run number: GitHub's run numbers had reached 65, Forgejo's start at 1 again.
+          TAG="${TAG:-$((1000 + GITHUB_RUN_NUMBER))}"
+          IMAGE="${{ env.registry }}/${{ env.repo }}:${TAG}"
+          # No registry cache flags: the self-hosted runner's `docker` is a
+          # Podman/buildah shim that rejects buildx's `type=registry,...,mode=max`
+          # syntax ("invalid repo"), which broke every build on this branch. The
+          # builder keeps a persistent local layer cache on the runner instead.
+          docker build -t "$IMAGE" .
+          digest_file="$(mktemp "${RUNNER_TEMP:-/tmp}/steam-lobby-digest.XXXXXX")"
+          trap 'rm -f "$digest_file"' EXIT
+          # The self-hosted Podman runner writes the digest returned by the
+          # registry for the pushed top-level manifest to this file.
+          docker push --digestfile "$digest_file" "$IMAGE"
+          digest="$(tr -d '\r\n' < "$digest_file")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+            echo "Push did not return a valid top-level image digest" >&2
+            exit 1
+          }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          # The Deployment is Recreate: a tag that cannot be pulled would take the lobby down.
+          [[ "$(skopeo inspect --authfile "$DOCKER_CONFIG/config.json" --format '{{.Digest}}' "docker://$IMAGE")" == "$digest" ]]
+
+      - name: Remove the registry login
+        if: always()
+        run: '[ -z "${DOCKER_CONFIG:-}" ] || rm -rf "$DOCKER_CONFIG"'
+
+  client-tests:
+    # Scoped to umvc3-client on purpose: it needs no Postgres and no Temporal,
+    # so it is the one suite that can gate every push. The workspace-wide suite
+    # (`just test`) still needs both and is not run here.
+    #
+    # Read-only, but it does execute repository code, so it keeps the build
+    # job's fork guard: a fork PR must not run on the self-hosted runner.
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: [self-hosted, nixos]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Test, lint and format-check the native client
+        shell: bash
+        run: |
+          set -euo pipefail
+          nix-shell shell.nix --run "cargo test -p umvc3-client && cargo clippy -p umvc3-client --all-targets -- -D warnings && cargo fmt -p umvc3-client -- --check"
+
+  deploy:
+    needs: [build, client-tests]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/production'
+    runs-on: [self-hosted, nixos]
+    timeout-minutes: 15
+    enable-openid-connect: true
+    steps:
+      - name: Point argo at the new image
+        env:
+          # Authorized Integration "steam-lobby-fj" (argo scripts/forgejo-ci-integrations.sh). Not a secret.
+          AUDIENCE: "u:35:0ade777a-43b4-4eeb-ba4f-0b652f5f5734"
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^[0-9]+$ ]] || { echo "Invalid image tag" >&2; exit 1; }
+          dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
+          git clone -q https://git.2143.me/2143-Labs/argo.git "$dir"
+          cd "$dir"
+          nix shell nixpkgs#python3 -c python3 - "$TAG" <<'PY'
+          import os, re, sys, tempfile
+          from pathlib import Path
+
+          path = Path("workloads/steam-lobby/deployment.yaml")
+          tag = sys.argv[1]
+          lines = path.read_text().splitlines(keepends=True)
+          image = re.compile(r"^(\s*image:\s*)\S+/steam-lobby[:@]\S+(\s*)$")
+          hits = [i for i, line in enumerate(lines) if image.match(line.rstrip("\n"))]
+          if len(hits) != 1:
+              raise SystemExit(f"expected one steam-lobby image scalar, found {len(hits)}")
+          match = image.match(lines[hits[0]].rstrip("\n"))
+          lines[hits[0]] = f"{match.group(1)}registry.ts.2143.me/2143-labs/steam-lobby:{tag}{match.group(2)}\n"
+
+          names = [i for i, line in enumerate(lines) if re.match(r"^\s*- name:\s*GAME_MODES\s*$", line.rstrip("\n"))]
+          if len(names) != 1:
+              raise SystemExit(f"expected one GAME_MODES entry, found {len(names)}")
+          value = next((i for i in range(names[0] + 1, min(names[0] + 5, len(lines)))
+                        if re.match(r"^\s+value:\s*", lines[i])), None)
+          if value is None:
+              raise SystemExit("GAME_MODES has no nearby value scalar")
+          indent = re.match(r"^(\s*)value:", lines[value]).group(1)
+          lines[value] = f'{indent}value: "pong_1v1:p2p,rps_1v1:p2p"\n'
+
+          strategies = [i for i, line in enumerate(lines) if re.match(r"^  strategy:\s*$", line.rstrip("\n"))]
+          if len(strategies) > 1:
+              raise SystemExit("multiple top-level deployment strategies found")
+          if strategies:
+              start = strategies[0]
+              end = next((i for i in range(start + 1, len(lines))
+                          if re.match(r"^  [A-Za-z][A-Za-z0-9]*:", lines[i])), len(lines))
+              lines[start:end] = ["  strategy:\n", "    type: Recreate\n"]
+          else:
+              selectors = [i for i, line in enumerate(lines) if re.match(r"^  selector:\s*$", line.rstrip("\n"))]
+              if len(selectors) != 1:
+                  raise SystemExit(f"expected one top-level selector, found {len(selectors)}")
+              lines[selectors[0]:selectors[0]] = ["  strategy:\n", "    type: Recreate\n"]
+
+          # The images are on a private registry; the namespace already has this Secret.
+          if not any(re.match(r"^\s+imagePullSecrets:", line) for line in lines):
+              containers = [i for i, line in enumerate(lines) if re.match(r"^      containers:\s*$", line.rstrip("\n"))]
+              if len(containers) != 1:
+                  raise SystemExit(f"expected one containers list, found {len(containers)}")
+              lines[containers[0]:containers[0]] = ["      imagePullSecrets:\n", "      - name: registry-pull\n"]
+
+          content = "".join(lines)
+          with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as handle:
+              handle.write(content)
+              temporary = handle.name
+          os.replace(temporary, path)
+          PY
+          file=workloads/steam-lobby/deployment.yaml
+          git diff --check
+          [[ -z "$(git diff --name-only)" || "$(git diff --name-only)" == "$file" ]] || { echo "Unexpected files changed" >&2; exit 1; }
+          scripts/ci-bump.sh "bump steam-lobby image to $TAG"
