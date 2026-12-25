@@ -562,22 +562,17 @@ the tests fail fast with a connection error.
 
 ## Deploying
 
-A push to `main` builds and pushes the image to GHCR, but deploys nothing:
-both promotion jobs are gated to `workflow_dispatch`. Deploy by dispatching the
-workflow with a target (Actions → **server** → *Run workflow*, or):
+A push to `main` builds, tests and pushes the image to zot (`registry.ts.2143.me`), but deploys
+nothing. To deploy `pvp.john2143.com`, push `main` to the protected branch `production`:
 
 ```bash
-gh workflow run server --field target=timestone
+git fetch origin && git push origin origin/main:production
 ```
 
-`target=timestone` pins the image digest into `2143-Labs/timestone-argo`, which
-ArgoCD syncs to `umvc3-ranked.hero-rehab.xyz`. `target=reference` updates the
-image tag in `2143-Labs/argo` for `pvp.john2143.com`, and on every run also
-sets that Deployment's `GAME_MODES` to `pong_1v1:p2p,rps_1v1:p2p` and its
-strategy to `Recreate`: hand edits to either in argo are overwritten by the
-next promotion, so change them in this workflow instead. Each target runs in a
-`main`-restricted GitHub Environment of the same name, so only `main` can
-deploy and each target's deploy key is scoped to its own environment.
+That run points `2143-Labs/argo` at the new image, and always also sets that Deployment's
+`GAME_MODES` to `pong_1v1:p2p,rps_1v1:p2p` and its strategy to `Recreate`: hand edits to either
+in argo are overwritten by the next deploy, so change them in `.forgejo/workflows/build.yaml`
+instead.
 
 The image build bakes dependencies from a stub copy of every workspace member,
 so adding a crate means adding its manifest and stub to the `Dockerfile` too.

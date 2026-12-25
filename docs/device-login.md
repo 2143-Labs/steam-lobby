@@ -216,7 +216,7 @@ second time.
 Covered by `umvc3-client/tests/device_session.rs` against an in-process mock of
 this contract (15 subprocess tests) plus 39 unit tests in `api.rs`, `ini.rs` and
 `session.rs`. The client suite runs in CI on every push to `main` and every
-in-repo PR (`client-tests` in `.github/workflows/build.yaml`) — it needs
+in-repo PR (`client-tests` in `.forgejo/workflows/build.yaml`) — it needs
 neither Postgres nor Temporal, which is why it is the one suite that can gate
 every push.
 
